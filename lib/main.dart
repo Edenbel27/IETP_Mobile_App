@@ -1,12 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 
-import 'config/telemetry_config.dart';
 import 'mock/mock_data.dart';
-import 'services/telemetry_service.dart';
+
 
 enum DataSource { mock, live }
 
@@ -35,7 +36,60 @@ class MyApp extends StatelessWidget {
               displayColor: const Color(0xFF1C1F26),
             ),
       ),
-      home: const SeismicDashboardPage(),
+      home: const SplashScreen(),
+    );
+  }
+}
+
+class SplashScreen extends StatefulWidget {
+  const SplashScreen({super.key});
+
+  @override
+  State<SplashScreen> createState() => _SplashScreenState();
+}
+
+class _SplashScreenState extends State<SplashScreen> {
+  @override
+  void initState() {
+    super.initState();
+    Future.delayed(const Duration(seconds: 3), () {
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (context) => const SeismicDashboardPage()),
+      );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF6D4BFF),
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.ssid_chart, color: Colors.white, size: 80),
+            const SizedBox(height: 24),
+            const Text(
+              'Seismic Monitor',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 28,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 1.2,
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Low-Cost Seismometer System',
+              style: TextStyle(
+                color: Colors.white70,
+                fontSize: 16,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -62,12 +116,16 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
 
   Timer? _ticker;
   final Random _rng = Random();
-  TelemetryService? _telemetry;
-  StreamSubscription<VibrationSample>? _liveSub;
+  Timer? _statusTimer;
+  String _lastLiveError = '';
+
+  // ESP32 AP IP (default softAP is usually 192.168.4.1). Change if you use STA mode.
+  static const String _espBaseUrl = 'http://192.168.4.1';
 
   DataSource dataSource = DataSource.mock;
 
-  bool get isLiveConnected => _telemetry != null && _liveSub != null;
+  bool get isLiveConnected =>
+      dataSource == DataSource.live && _statusTimer != null && _lastLiveError.isEmpty;
 
   Color get primary => const Color(0xFF6D4BFF);
   Color get danger => const Color(0xFFFF4D67);
@@ -84,8 +142,7 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
   @override
   void dispose() {
     _ticker?.cancel();
-    _liveSub?.cancel();
-    _telemetry?.dispose();
+    _statusTimer?.cancel();
     super.dispose();
   }
 
@@ -124,6 +181,17 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
   }
 
   Widget _headerCard() {
+    final statusLabel = dataSource == DataSource.mock
+        ? 'Mock'
+        : (isLiveConnected
+            ? 'Live'
+            : (_lastLiveError.isEmpty ? 'Connecting' : 'Retrying'));
+    final statusColor = dataSource == DataSource.mock
+        ? primary
+        : (isLiveConnected
+            ? success
+            : (_lastLiveError.isEmpty ? warning : danger));
+
     return _seismicCard(
       gradient: const LinearGradient(
         colors: [Color(0xFF6D4BFF), Color(0xFF8E5DFF)],
@@ -177,7 +245,7 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
               ],
             ),
           ),
-          _statusPill(label: 'Live', color: success),
+          _statusPill(label: statusLabel, color: statusColor),
         ],
       ),
     );
@@ -264,15 +332,18 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
             ),
             child: Slider(
               value: threshold,
-              min: 0.5,
+              min: 0.1,
               max: 20.0,
-              divisions: 39,
+              divisions: 199, // 0.1g steps
               label: '${threshold.toStringAsFixed(1)} g',
               onChanged: (value) {
                 setState(() {
                   threshold = double.parse(value.toStringAsFixed(1));
                   _recomputeStats(DateTime.now());
                 });
+                if (dataSource == DataSource.live) {
+                  _pushThresholdToEsp(threshold);
+                }
               },
             ),
           ),
@@ -346,39 +417,45 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
   }
 
   Widget _statRow() {
-    return Row(
-      children: [
-        Expanded(
-          child: _statCard(
-            label: 'Maximum',
-            value: maximumMagnitude,
-            subtitle: 'last 30s',
-            color: warning,
-            icon: Icons.area_chart,
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 160,
+            child: _statCard(
+              label: 'Maximum',
+              value: maximumMagnitude,
+              subtitle: 'last 30s',
+              color: warning,
+              icon: Icons.area_chart,
+            ),
           ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _statCard(
-            label: 'Average',
-            value: averageMagnitude,
-            subtitle: 'last 30s',
-            color: success,
-            icon: Icons.trending_down,
+          const SizedBox(width: 10),
+          SizedBox(
+            width: 160,
+            child: _statCard(
+              label: 'Average',
+              value: averageMagnitude,
+              subtitle: 'last 30s',
+              color: success,
+              icon: Icons.trending_down,
+            ),
           ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _statCard(
-            label: 'Alert Count',
-            value: alertCountToday.toDouble(),
-            subtitle: 'today | recent: $alertCountRecent',
-            color: danger,
-            icon: Icons.notification_important,
-            isInteger: true,
+          const SizedBox(width: 10),
+          SizedBox(
+            width: 160,
+            child: _statCard(
+              label: 'Alert Count',
+              value: alertCountToday.toDouble(),
+              subtitle: 'today | recent: $alertCountRecent',
+              color: danger,
+              icon: Icons.notification_important,
+              isInteger: true,
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -556,41 +633,47 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
             icon: Icons.calendar_today,
           ),
           const SizedBox(height: 12),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(
-                child: _summaryItem(
-                  label: 'Peak Magnitude',
-                  value: peak.toStringAsFixed(3),
-                  icon: Icons.ssid_chart,
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 120,
+                  child: _summaryItem(
+                    label: 'Peak Magnitude',
+                    value: peak.toStringAsFixed(3),
+                    icon: Icons.ssid_chart,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _summaryItem(
-                  label: 'Avg Magnitude',
-                  value: avg.toStringAsFixed(3),
-                  icon: Icons.analytics_outlined,
+                const SizedBox(width: 12),
+                SizedBox(
+                  width: 120,
+                  child: _summaryItem(
+                    label: 'Avg Magnitude',
+                    value: avg.toStringAsFixed(3),
+                    icon: Icons.analytics_outlined,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _summaryItem(
-                  label: 'Low Magnitude',
-                  value: low.toStringAsFixed(3),
-                  icon: Icons.trending_down,
+                const SizedBox(width: 12),
+                SizedBox(
+                  width: 120,
+                  child: _summaryItem(
+                    label: 'Low Magnitude',
+                    value: low.toStringAsFixed(3),
+                    icon: Icons.trending_down,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _summaryItem(
-                  label: 'Alerts Today',
-                  value: alertCountToday.toString(),
-                  icon: Icons.notification_important,
+                const SizedBox(width: 12),
+                SizedBox(
+                  width: 120,
+                  child: _summaryItem(
+                    label: 'Alerts Today',
+                    value: alertCountToday.toString(),
+                    icon: Icons.notification_important,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
           const SizedBox(height: 12),
           const Text(
@@ -806,6 +889,70 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
         .length;
   }
 
+  Future<void> _fetchEspStatus() async {
+    try {
+      final res = await http
+          .get(Uri.parse('$_espBaseUrl/status'))
+          .timeout(const Duration(seconds: 3));
+
+      if (res.statusCode != 200) {
+        _recordLiveError('HTTP ${res.statusCode}');
+        return;
+      }
+
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      final maxMag = (body['maxMag'] as num?)?.toDouble() ?? 0.0;
+      final rawAlert = body['alertActive'];
+      final alertActive = rawAlert == true || rawAlert == 'true';
+      final deviceThreshold = (body['threshold'] as num?)?.toDouble();
+      final now = DateTime.now();
+
+      _ingestSample(
+        VibrationSample(timestamp: now, magnitude: maxMag),
+        now,
+      );
+
+      if (deviceThreshold != null && (deviceThreshold - threshold).abs() > 1e-6) {
+        setState(() {
+          threshold = deviceThreshold;
+        });
+      }
+
+      if (alertActive && maxMag < threshold) {
+        setState(() {
+          lastAlert = now;
+          lastAlertMagnitude = max(threshold, maxMag);
+        });
+      }
+
+      if (_lastLiveError.isNotEmpty) {
+        setState(() => _lastLiveError = '');
+      }
+    } catch (e) {
+      _recordLiveError(e.toString());
+    }
+  }
+
+  void _recordLiveError(String message) {
+    if (_lastLiveError == message) return;
+    setState(() {
+      _lastLiveError = message;
+    });
+    _showToast('ESP status: $message');
+  }
+
+  Future<void> _pushThresholdToEsp(double value) async {
+    try {
+      final uri = Uri.parse('$_espBaseUrl/set_threshold?g=${value.toStringAsFixed(2)}');
+      final res = await http.get(uri).timeout(const Duration(seconds: 3));
+      if (res.statusCode != 200) {
+        _showToast('Set threshold failed: ${res.statusCode}');
+      }
+    } catch (e) {
+      _showToast('Set threshold error: $e');
+    }
+  }
+
   Future<void> _switchSource(DataSource source) async {
     if (source == DataSource.mock) {
       await _stopLive();
@@ -818,36 +965,20 @@ class _SeismicDashboardPageState extends State<SeismicDashboardPage> {
 
   Future<void> _startLive() async {
     _ticker?.cancel();
-    _liveSub?.cancel();
+    _statusTimer?.cancel();
     _resetLiveMetrics();
+    _lastLiveError = '';
 
-    _telemetry ??= TelemetryService(defaultTelemetryConfig);
-    try {
-      await _telemetry!.connect();
-      _liveSub = _telemetry!.stream.listen((sample) {
-        _ingestSample(sample, sample.timestamp);
-      }, onError: (err) {
-        final msg = (err?.toString() ?? '').toLowerCase();
-        // Only surface connection-level issues; skip noisy parse payloads.
-        final shouldToast = msg.contains('connect') || msg.contains('disconnected');
-        if (shouldToast) {
-          _showToast('MQTT: $msg');
-        } else {
-          debugPrint('MQTT non-fatal: $msg');
-        }
-        setState(() {});
-      });
-    } catch (e) {
-      debugPrint('MQTT connect failed: $e');
-      _showToast('MQTT connect failed: $e');
-      setState(() {});
-    }
+    _statusTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _fetchEspStatus(),
+    );
   }
 
   Future<void> _stopLive() async {
-    await _liveSub?.cancel();
-    _liveSub = null;
-    await _telemetry?.disconnect();
+    _statusTimer?.cancel();
+    _statusTimer = null;
+    _lastLiveError = '';
   }
 
   void _ingestSample(VibrationSample sample, DateTime now) {
